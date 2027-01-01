@@ -1,0 +1,1521 @@
+--[[
+    Exøtic Auto Send v2 - Steal a Brainrot
+    - Envío automático de duelos en orden y sin repetidos
+    - Validación real de respuesta del servidor + protección contra bloqueos (timeout)
+    - Fallback GUI optimizado (sin esperas fijas innecesarias)
+    - Lista desplegable en tiempo real por jugador (En cola / Enviando / OK / Fallo + reintento individual)
+    - Detección automática de nuevos jugadores, delay configurable y escala de GUI ajustable
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local Net = ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Net")
+
+-- ============================================================================
+-- CONTENEDOR SEGURO PARA LA GUI
+-- ============================================================================
+local function getGuiParent()
+    if typeof(gethui) == "function" then
+        local ok, container = pcall(gethui)
+        if ok and container then
+            return container
+        end
+    end
+
+    local okCore = pcall(function()
+        return CoreGui.Name
+    end)
+    if okCore then
+        return CoreGui
+    end
+
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local guiParent = getGuiParent()
+local existingGui = guiParent:FindFirstChild("ExoticAutoSendGUI")
+if existingGui then
+    existingGui:Destroy()
+end
+
+-- ============================================================================
+-- ESTADO GENERAL Y PALETA MORADO ELÉCTRICO
+-- ============================================================================
+local state = {
+    enabled = false,
+    destroyed = false,
+    minimized = false,
+    listExpanded = false,
+    delay = 1.5,
+    scale = 1.0,
+}
+
+local duelState = {
+    duelRemote = nil,
+}
+
+local orderedEntries = {}
+local entriesByUserId = {}
+local connections = {}
+
+local REMOTE_TIMEOUT = 4.5
+
+local THEME = {
+    BgMain = Color3.fromRGB(13, 9, 24),
+    BgHeader = Color3.fromRGB(20, 13, 38),
+    BgCard = Color3.fromRGB(24, 16, 44),
+    BgRow = Color3.fromRGB(20, 13, 36),
+    BgInput = Color3.fromRGB(16, 10, 30),
+    ElectricPurple = Color3.fromRGB(157, 0, 255),
+    BrightViolet = Color3.fromRGB(198, 96, 255),
+    DeepPurple = Color3.fromRGB(78, 22, 138),
+    OffButton = Color3.fromRGB(36, 25, 60),
+    TextPrimary = Color3.fromRGB(246, 240, 255),
+    TextMuted = Color3.fromRGB(164, 148, 194),
+    Success = Color3.fromRGB(95, 255, 175),
+    Warning = Color3.fromRGB(255, 195, 85),
+    Danger = Color3.fromRGB(255, 82, 122),
+    Pending = Color3.fromRGB(155, 140, 185),
+}
+
+-- ============================================================================
+-- LÓGICA MEJORADA DE ENVÍO DE DUELOS
+-- ============================================================================
+local function isHashedRemoteName(remoteName)
+    if type(remoteName) ~= "string" then
+        return false
+    end
+
+    local cleanName = remoteName:match("^RF/(.+)$") or remoteName
+    return #cleanName >= 32 and not cleanName:find("/")
+end
+
+local function findServiceRemote(serviceName)
+    local children = Net:GetChildren()
+    local anchorIndex
+
+    for i, child in ipairs(children) do
+        if child.Name == "RF/" .. serviceName then
+            anchorIndex = i
+            break
+        end
+    end
+
+    if not anchorIndex then
+        return nil
+    end
+
+    for offset = 1, 5 do
+        local prevIndex = anchorIndex - offset
+        if prevIndex >= 1 then
+            local candidate = children[prevIndex]
+            if candidate and candidate:IsA("RemoteFunction") and isHashedRemoteName(candidate.Name) then
+                return candidate
+            end
+        end
+
+        local nextIndex = anchorIndex + offset
+        if nextIndex <= #children then
+            local candidate = children[nextIndex]
+            if candidate and candidate:IsA("RemoteFunction") and isHashedRemoteName(candidate.Name) then
+                return candidate
+            end
+        end
+    end
+
+    return nil
+end
+
+local function getDuelRemote()
+    if duelState.duelRemote and duelState.duelRemote.Parent then
+        return duelState.duelRemote
+    end
+
+    duelState.duelRemote = findServiceRemote("uelsMachineService/Invite")
+    return duelState.duelRemote
+end
+
+local function trimReason(text)
+    local str = tostring(text or "Error")
+    str = str:gsub("^%s+", ""):gsub("%s+$", "")
+    if #str > 26 then
+        str = string.sub(str, 1, 24) .. ".."
+    end
+    return str
+end
+
+-- Invoca el RemoteFunction con límite de tiempo y valida la respuesta real del servidor
+-- Retorna: ok (bool), info (string), shouldFallback (bool)
+local function invokeRemoteWithTimeout(remote, userId, timeoutSec)
+    local done = false
+    local callOk = false
+    local res1, res2 = nil, nil
+
+    task.spawn(function()
+        local ok, r1, r2 = pcall(function()
+            return remote:InvokeServer(userId)
+        end)
+        callOk = ok
+        res1 = r1
+        res2 = r2
+        done = true
+    end)
+
+    local elapsed = 0
+    while not done and elapsed < timeoutSec do
+        if state.destroyed then
+            return false, "Cancelado", false
+        end
+        task.wait(0.05)
+        elapsed += 0.05
+    end
+
+    if not done then
+        return false, "Timeout Remote", true
+    end
+
+    if not callOk then
+        return false, "Error Remote", true
+    end
+
+    -- Validación real de lo que devolvió el servidor
+    if res1 == false then
+        local reason = (type(res2) == "string" and res2 ~= "") and res2 or "Rechazado"
+        return false, trimReason(reason), false
+    end
+
+    if type(res1) == "table" then
+        if res1.success == false or res1.Success == false or res1.ok == false then
+            local reason = res1.error or res1.Error or res1.message or res1.Message or "Rechazado"
+            return false, trimReason(reason), false
+        end
+    end
+
+    if type(res1) == "string" then
+        local lower = string.lower(res1)
+        if
+            lower:find("fail")
+            or lower:find("error")
+            or lower:find("cool")
+            or lower:find("busy")
+            or lower:find("wait")
+            or lower:find("already")
+            or lower:find("cannot")
+            or lower:find("can't")
+            or lower:find("invalid")
+            or lower:find("not ")
+        then
+            return false, trimReason(res1), false
+        end
+    end
+
+    return true, "OK · Remote", false
+end
+
+-- Fallback GUI optimizado: sondea GlobalList rápidamente en lugar de esperar 1.5s fijos
+local function sendDuelThroughGui(userId, username)
+    if not username or username == "" then
+        return false, "Usuario inválido"
+    end
+
+    if typeof(firesignal) ~= "function" then
+        return false, "Sin firesignal"
+    end
+
+    local ok, success, message = pcall(function()
+        local playerGui = LocalPlayer:WaitForChild("PlayerGui", 1.5)
+        if not playerGui then
+            return false, "Sin PlayerGui"
+        end
+
+        local duelsGui = playerGui:FindFirstChild("DuelsMachinePlayerList")
+        local container = duelsGui and duelsGui:FindFirstChild("DuelsMachinePlayerList")
+        if not container then
+            return false, "GUI Duelos cerrada"
+        end
+
+        local searchFrame = container:FindFirstChild("SearchFrame")
+        local searchBox = searchFrame and searchFrame:FindFirstChild("SearchBox")
+        if not searchBox or not searchBox:IsA("TextBox") then
+            return false, "Sin SearchBox"
+        end
+
+        local globalList = container:FindFirstChild("GlobalList")
+        if not globalList then
+            return false, "Sin GlobalList"
+        end
+
+        searchBox.Text = ""
+        task.wait(0.08)
+        searchBox.Text = username
+        pcall(function()
+            firesignal(searchBox.FocusLost, true)
+        end)
+
+        local targetLower = string.lower(username)
+        local targetIdStr = tostring(userId)
+
+        -- Busca activamente cada 0.1s hasta un máximo de 1.8s
+        local maxWait = 1.8
+        local waited = 0
+        while waited <= maxWait do
+            if state.destroyed then
+                return false, "Cancelado"
+            end
+
+            for _, entry in ipairs(globalList:GetChildren()) do
+                if entry.Name then
+                    local idSuffix = entry.Name:match("_(%d+)$")
+                    local parsedName = entry.Name:match("^(.+)_%d+$") or entry.Name
+
+                    if (idSuffix and idSuffix == targetIdStr) or string.lower(parsedName) == targetLower then
+                        local fill = entry:FindFirstChild("Fill")
+                        local sendBtn = fill and fill:FindFirstChild("Send")
+
+                        if sendBtn and (sendBtn:IsA("ImageButton") or sendBtn:IsA("TextButton")) then
+                            firesignal(sendBtn.MouseButton1Click)
+                            firesignal(sendBtn.Activated)
+                            return true, "OK · GUI"
+                        end
+                    end
+                end
+            end
+
+            task.wait(0.1)
+            waited += 0.1
+        end
+
+        return false, "No en lista GUI"
+    end)
+
+    if not ok then
+        return false, trimReason(success)
+    end
+
+    return success, message
+end
+
+local function sendDuelInvitation(userId, username)
+    local remote = getDuelRemote()
+    if remote then
+        local ok, info, shouldFallback = invokeRemoteWithTimeout(remote, userId, REMOTE_TIMEOUT)
+        if ok then
+            return true, info
+        end
+
+        if not shouldFallback then
+            return false, info
+        end
+    end
+
+    return sendDuelThroughGui(userId, username)
+end
+
+-- ============================================================================
+-- CONSTRUCCIÓN DE LA GUI: EXØTIC AUTO SEND
+-- ============================================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ExoticAutoSendGUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = guiParent
+
+local GUI_WIDTH = 315
+local MINI_HEIGHT = 40
+local COLLAPSED_HEIGHT = 316
+local DROPDOWN_HEIGHT = 152
+local EXPANDED_HEIGHT = COLLAPSED_HEIGHT + DROPDOWN_HEIGHT + 7
+
+local MINI_SIZE = UDim2.new(0, GUI_WIDTH, 0, MINI_HEIGHT)
+local COLLAPSED_SIZE = UDim2.new(0, GUI_WIDTH, 0, COLLAPSED_HEIGHT)
+local EXPANDED_SIZE = UDim2.new(0, GUI_WIDTH, 0, EXPANDED_HEIGHT)
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = COLLAPSED_SIZE
+MainFrame.Position = UDim2.new(0.5, 0, 0.18, 0)
+MainFrame.AnchorPoint = Vector2.new(0.5, 0)
+MainFrame.BackgroundColor3 = THEME.BgMain
+MainFrame.BorderSizePixel = 0
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+
+local UIScaleObj = Instance.new("UIScale")
+UIScaleObj.Scale = state.scale
+UIScaleObj.Parent = MainFrame
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 14)
+MainCorner.Parent = MainFrame
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(255, 255, 255)
+MainStroke.Thickness = 2
+MainStroke.Transparency = 0.15
+MainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+MainStroke.Parent = MainFrame
+
+local StrokeGradient = Instance.new("UIGradient")
+StrokeGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, THEME.ElectricPurple),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(232, 142, 255)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(92, 0, 210)),
+})
+StrokeGradient.Parent = MainStroke
+
+-- Header arrastrable
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, 0, 0, MINI_HEIGHT)
+Header.BackgroundColor3 = THEME.BgHeader
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+
+local HeaderCorner = Instance.new("UICorner")
+HeaderCorner.CornerRadius = UDim.new(0, 14)
+HeaderCorner.Parent = Header
+
+local HeaderBottomMask = Instance.new("Frame")
+HeaderBottomMask.Size = UDim2.new(1, 0, 0, 12)
+HeaderBottomMask.Position = UDim2.new(0, 0, 1, -12)
+HeaderBottomMask.BackgroundColor3 = THEME.BgHeader
+HeaderBottomMask.BorderSizePixel = 0
+HeaderBottomMask.Parent = Header
+
+local HeaderGlowLine = Instance.new("Frame")
+HeaderGlowLine.Size = UDim2.new(1, 0, 0, 2)
+HeaderGlowLine.Position = UDim2.new(0, 0, 1, -2)
+HeaderGlowLine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+HeaderGlowLine.BorderSizePixel = 0
+HeaderGlowLine.Parent = Header
+
+local GlowLineGradient = Instance.new("UIGradient")
+GlowLineGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(88, 0, 180)),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(218, 112, 255)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(88, 0, 180)),
+})
+GlowLineGradient.Parent = HeaderGlowLine
+
+local LiveDot = Instance.new("Frame")
+LiveDot.Size = UDim2.new(0, 9, 0, 9)
+LiveDot.Position = UDim2.new(0, 13, 0.5, -4)
+LiveDot.BackgroundColor3 = THEME.TextMuted
+LiveDot.BorderSizePixel = 0
+LiveDot.Parent = Header
+
+local LiveDotCorner = Instance.new("UICorner")
+LiveDotCorner.CornerRadius = UDim.new(1, 0)
+LiveDotCorner.Parent = LiveDot
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -92, 1, 0)
+TitleLabel.Position = UDim2.new(0, 28, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "Exøtic auto send"
+TitleLabel.Font = Enum.Font.GothamBlack
+TitleLabel.TextSize = 15
+TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = Header
+
+local TitleGradient = Instance.new("UIGradient")
+TitleGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(238, 188, 255)),
+    ColorSequenceKeypoint.new(0.55, Color3.fromRGB(185, 70, 255)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(238, 188, 255)),
+})
+TitleGradient.Parent = TitleLabel
+
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Size = UDim2.new(0, 24, 0, 24)
+MinimizeBtn.Position = UDim2.new(1, -58, 0.5, -12)
+MinimizeBtn.BackgroundColor3 = THEME.BgCard
+MinimizeBtn.Text = "—"
+MinimizeBtn.Font = Enum.Font.GothamBold
+MinimizeBtn.TextSize = 11
+MinimizeBtn.TextColor3 = THEME.BrightViolet
+MinimizeBtn.AutoButtonColor = false
+MinimizeBtn.Parent = Header
+
+local MinCorner = Instance.new("UICorner")
+MinCorner.CornerRadius = UDim.new(0, 6)
+MinCorner.Parent = MinimizeBtn
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 24, 0, 24)
+CloseBtn.Position = UDim2.new(1, -30, 0.5, -12)
+CloseBtn.BackgroundColor3 = THEME.BgCard
+CloseBtn.Text = "×"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 15
+CloseBtn.TextColor3 = THEME.Danger
+CloseBtn.AutoButtonColor = false
+CloseBtn.Parent = Header
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 6)
+CloseCorner.Parent = CloseBtn
+
+-- Contenido principal
+local Content = Instance.new("Frame")
+Content.Name = "Content"
+Content.Size = UDim2.new(1, -22, 1, -50)
+Content.Position = UDim2.new(0, 11, 0, 46)
+Content.BackgroundTransparency = 1
+Content.Parent = MainFrame
+
+local ContentLayout = Instance.new("UIListLayout")
+ContentLayout.Padding = UDim.new(0, 7)
+ContentLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+ContentLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ContentLayout.Parent = Content
+
+-- 1. TARJETA DE ESTADO Y CONTADORES
+local StatusCard = Instance.new("Frame")
+StatusCard.Size = UDim2.new(1, 0, 0, 50)
+StatusCard.BackgroundColor3 = THEME.BgCard
+StatusCard.BorderSizePixel = 0
+StatusCard.LayoutOrder = 1
+StatusCard.Parent = Content
+
+local StatusCorner = Instance.new("UICorner")
+StatusCorner.CornerRadius = UDim.new(0, 10)
+StatusCorner.Parent = StatusCard
+
+local StatusStroke = Instance.new("UIStroke")
+StatusStroke.Color = THEME.DeepPurple
+StatusStroke.Thickness = 1
+StatusStroke.Transparency = 0.25
+StatusStroke.Parent = StatusCard
+
+local StatusTopRow = Instance.new("Frame")
+StatusTopRow.Size = UDim2.new(1, -18, 0, 18)
+StatusTopRow.Position = UDim2.new(0, 9, 0, 6)
+StatusTopRow.BackgroundTransparency = 1
+StatusTopRow.Parent = StatusCard
+
+local CounterLabel = Instance.new("TextLabel")
+CounterLabel.Size = UDim2.new(0.68, 0, 1, 0)
+CounterLabel.BackgroundTransparency = 1
+CounterLabel.Text = "OK: 0  •  Fallos: 0  •  Cola: 0"
+CounterLabel.Font = Enum.Font.GothamBold
+CounterLabel.TextSize = 11
+CounterLabel.TextColor3 = THEME.TextPrimary
+CounterLabel.TextXAlignment = Enum.TextXAlignment.Left
+CounterLabel.Parent = StatusTopRow
+
+local MethodBadge = Instance.new("TextLabel")
+MethodBadge.Size = UDim2.new(0.32, 0, 1, 0)
+MethodBadge.Position = UDim2.new(0.68, 0, 0, 0)
+MethodBadge.BackgroundTransparency = 1
+MethodBadge.Text = "Escaneando..."
+MethodBadge.Font = Enum.Font.GothamBold
+MethodBadge.TextSize = 10
+MethodBadge.TextColor3 = THEME.BrightViolet
+MethodBadge.TextXAlignment = Enum.TextXAlignment.Right
+MethodBadge.Parent = StatusTopRow
+
+local StatusDetailLabel = Instance.new("TextLabel")
+StatusDetailLabel.Size = UDim2.new(1, -18, 0, 18)
+StatusDetailLabel.Position = UDim2.new(0, 9, 0, 26)
+StatusDetailLabel.BackgroundTransparency = 1
+StatusDetailLabel.Text = "En pausa • Pulsa ON para empezar"
+StatusDetailLabel.Font = Enum.Font.GothamMedium
+StatusDetailLabel.TextSize = 11
+StatusDetailLabel.TextColor3 = THEME.TextMuted
+StatusDetailLabel.TextXAlignment = Enum.TextXAlignment.Left
+StatusDetailLabel.TextTruncate = Enum.TextTruncate.AtEnd
+StatusDetailLabel.Parent = StatusCard
+
+-- 2. BOTÓN ON / OFF
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(1, 0, 0, 38)
+ToggleBtn.BackgroundColor3 = THEME.OffButton
+ToggleBtn.Text = "AUTO SEND: OFF"
+ToggleBtn.Font = Enum.Font.GothamBlack
+ToggleBtn.TextSize = 14
+ToggleBtn.TextColor3 = THEME.TextPrimary
+ToggleBtn.AutoButtonColor = false
+ToggleBtn.LayoutOrder = 2
+ToggleBtn.Parent = Content
+
+local ToggleCorner = Instance.new("UICorner")
+ToggleCorner.CornerRadius = UDim.new(0, 10)
+ToggleCorner.Parent = ToggleBtn
+
+local ToggleStroke = Instance.new("UIStroke")
+ToggleStroke.Color = THEME.ElectricPurple
+ToggleStroke.Thickness = 1.5
+ToggleStroke.Transparency = 0.45
+ToggleStroke.Parent = ToggleBtn
+
+-- Helper para filas de ajuste
+local function createControlRow(titleText, layoutOrder)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 35)
+    row.BackgroundColor3 = THEME.BgCard
+    row.BorderSizePixel = 0
+    row.LayoutOrder = layoutOrder
+    row.Parent = Content
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 9)
+    corner.Parent = row
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = THEME.DeepPurple
+    stroke.Thickness = 1
+    stroke.Transparency = 0.35
+    stroke.Parent = row
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(0.46, 0, 1, 0)
+    label.Position = UDim2.new(0, 11, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = titleText
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 11
+    label.TextColor3 = THEME.TextPrimary
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = row
+
+    local controls = Instance.new("Frame")
+    controls.Size = UDim2.new(0.5, -9, 0, 24)
+    controls.Position = UDim2.new(0.5, 0, 0.5, -12)
+    controls.BackgroundTransparency = 1
+    controls.Parent = row
+
+    local minusBtn = Instance.new("TextButton")
+    minusBtn.Size = UDim2.new(0, 25, 1, 0)
+    minusBtn.Position = UDim2.new(0, 0, 0, 0)
+    minusBtn.BackgroundColor3 = THEME.BgInput
+    minusBtn.Text = "-"
+    minusBtn.Font = Enum.Font.GothamBlack
+    minusBtn.TextSize = 15
+    minusBtn.TextColor3 = THEME.BrightViolet
+    minusBtn.AutoButtonColor = false
+    minusBtn.Parent = controls
+
+    local minusCorner = Instance.new("UICorner")
+    minusCorner.CornerRadius = UDim.new(0, 6)
+    minusCorner.Parent = minusBtn
+
+    local plusBtn = Instance.new("TextButton")
+    plusBtn.Size = UDim2.new(0, 25, 1, 0)
+    plusBtn.Position = UDim2.new(1, -25, 0, 0)
+    plusBtn.BackgroundColor3 = THEME.BgInput
+    plusBtn.Text = "+"
+    plusBtn.Font = Enum.Font.GothamBlack
+    plusBtn.TextSize = 14
+    plusBtn.TextColor3 = THEME.BrightViolet
+    plusBtn.AutoButtonColor = false
+    plusBtn.Parent = controls
+
+    local plusCorner = Instance.new("UICorner")
+    plusCorner.CornerRadius = UDim.new(0, 6)
+    plusCorner.Parent = plusBtn
+
+    return row, controls, minusBtn, plusBtn
+end
+
+-- 3. CONFIGURACIÓN DE ESPERA (DELAY)
+local _, delayControls, delayMinusBtn, delayPlusBtn = createControlRow("Espera (seg)", 3)
+
+local DelayBox = Instance.new("TextBox")
+DelayBox.Size = UDim2.new(1, -56, 1, 0)
+DelayBox.Position = UDim2.new(0, 28, 0, 0)
+DelayBox.BackgroundColor3 = THEME.BgInput
+DelayBox.Text = string.format("%.1f", state.delay)
+DelayBox.PlaceholderText = "1.5"
+DelayBox.Font = Enum.Font.GothamBold
+DelayBox.TextSize = 11
+DelayBox.TextColor3 = THEME.TextPrimary
+DelayBox.ClearTextOnFocus = false
+DelayBox.Parent = delayControls
+
+local DelayCorner = Instance.new("UICorner")
+DelayCorner.CornerRadius = UDim.new(0, 6)
+DelayCorner.Parent = DelayBox
+
+local DelayStroke = Instance.new("UIStroke")
+DelayStroke.Color = THEME.ElectricPurple
+DelayStroke.Thickness = 1
+DelayStroke.Transparency = 0.65
+DelayStroke.Parent = DelayBox
+
+-- 4. CONFIGURACIÓN DE TAMAÑO
+local _, sizeControls, sizeMinusBtn, sizePlusBtn = createControlRow("Tamaño GUI", 4)
+
+local SizeValueBtn = Instance.new("TextButton")
+SizeValueBtn.Size = UDim2.new(1, -56, 1, 0)
+SizeValueBtn.Position = UDim2.new(0, 28, 0, 0)
+SizeValueBtn.BackgroundColor3 = THEME.BgInput
+SizeValueBtn.Text = "100%"
+SizeValueBtn.Font = Enum.Font.GothamBold
+SizeValueBtn.TextSize = 11
+SizeValueBtn.TextColor3 = THEME.TextPrimary
+SizeValueBtn.AutoButtonColor = false
+SizeValueBtn.Parent = sizeControls
+
+local SizeCorner = Instance.new("UICorner")
+SizeCorner.CornerRadius = UDim.new(0, 6)
+SizeCorner.Parent = SizeValueBtn
+
+-- 5. FILA DE ACCIONES: RESET INVITES + REINTENTAR FALLOS
+local ActionRow = Instance.new("Frame")
+ActionRow.Size = UDim2.new(1, 0, 0, 34)
+ActionRow.BackgroundTransparency = 1
+ActionRow.LayoutOrder = 5
+ActionRow.Parent = Content
+
+local ResetBtn = Instance.new("TextButton")
+ResetBtn.Size = UDim2.new(0.5, -3, 1, 0)
+ResetBtn.Position = UDim2.new(0, 0, 0, 0)
+ResetBtn.BackgroundColor3 = THEME.BgCard
+ResetBtn.Text = "↻ Reset Invites"
+ResetBtn.Font = Enum.Font.GothamBold
+ResetBtn.TextSize = 11
+ResetBtn.TextColor3 = THEME.BrightViolet
+ResetBtn.AutoButtonColor = false
+ResetBtn.Parent = ActionRow
+
+local ResetCorner = Instance.new("UICorner")
+ResetCorner.CornerRadius = UDim.new(0, 9)
+ResetCorner.Parent = ResetBtn
+
+local ResetStroke = Instance.new("UIStroke")
+ResetStroke.Color = THEME.ElectricPurple
+ResetStroke.Thickness = 1.2
+ResetStroke.Transparency = 0.35
+ResetStroke.Parent = ResetBtn
+
+local RetryFailedBtn = Instance.new("TextButton")
+RetryFailedBtn.Size = UDim2.new(0.5, -3, 1, 0)
+RetryFailedBtn.Position = UDim2.new(0.5, 3, 0, 0)
+RetryFailedBtn.BackgroundColor3 = THEME.BgCard
+RetryFailedBtn.Text = "⚡ Reintentar fallos"
+RetryFailedBtn.Font = Enum.Font.GothamBold
+RetryFailedBtn.TextSize = 11
+RetryFailedBtn.TextColor3 = THEME.Warning
+RetryFailedBtn.AutoButtonColor = false
+RetryFailedBtn.Parent = ActionRow
+
+local RetryCorner = Instance.new("UICorner")
+RetryCorner.CornerRadius = UDim.new(0, 9)
+RetryCorner.Parent = RetryFailedBtn
+
+local RetryStroke = Instance.new("UIStroke")
+RetryStroke.Color = THEME.DeepPurple
+RetryStroke.Thickness = 1.2
+RetryStroke.Transparency = 0.25
+RetryStroke.Parent = RetryFailedBtn
+
+-- 6. BOTÓN DESPLEGABLE DE LISTA DE JUGADORES
+local DropdownBtn = Instance.new("TextButton")
+DropdownBtn.Size = UDim2.new(1, 0, 0, 34)
+DropdownBtn.BackgroundColor3 = THEME.BgHeader
+DropdownBtn.Text = ""
+DropdownBtn.AutoButtonColor = false
+DropdownBtn.LayoutOrder = 6
+DropdownBtn.Parent = Content
+
+local DropdownBtnCorner = Instance.new("UICorner")
+DropdownBtnCorner.CornerRadius = UDim.new(0, 9)
+DropdownBtnCorner.Parent = DropdownBtn
+
+local DropdownBtnStroke = Instance.new("UIStroke")
+DropdownBtnStroke.Color = THEME.ElectricPurple
+DropdownBtnStroke.Thickness = 1.2
+DropdownBtnStroke.Transparency = 0.4
+DropdownBtnStroke.Parent = DropdownBtn
+
+local DropdownTitle = Instance.new("TextLabel")
+DropdownTitle.Size = UDim2.new(1, -36, 1, 0)
+DropdownTitle.Position = UDim2.new(0, 11, 0, 0)
+DropdownTitle.BackgroundTransparency = 1
+DropdownTitle.Text = "📋 Lista de jugadores (0)"
+DropdownTitle.Font = Enum.Font.GothamBold
+DropdownTitle.TextSize = 11
+DropdownTitle.TextColor3 = THEME.TextPrimary
+DropdownTitle.TextXAlignment = Enum.TextXAlignment.Left
+DropdownTitle.Parent = DropdownBtn
+
+local DropdownArrow = Instance.new("TextLabel")
+DropdownArrow.Size = UDim2.new(0, 24, 1, 0)
+DropdownArrow.Position = UDim2.new(1, -28, 0, 0)
+DropdownArrow.BackgroundTransparency = 1
+DropdownArrow.Text = "▼"
+DropdownArrow.Font = Enum.Font.GothamBold
+DropdownArrow.TextSize = 11
+DropdownArrow.TextColor3 = THEME.BrightViolet
+DropdownArrow.Parent = DropdownBtn
+
+-- 7. CONTENEDOR DESPLEGABLE DE LA LISTA
+local DropdownContainer = Instance.new("Frame")
+DropdownContainer.Name = "DropdownContainer"
+DropdownContainer.Size = UDim2.new(1, 0, 0, 0)
+DropdownContainer.BackgroundColor3 = THEME.BgInput
+DropdownContainer.BorderSizePixel = 0
+DropdownContainer.ClipsDescendants = true
+DropdownContainer.Visible = false
+DropdownContainer.LayoutOrder = 7
+DropdownContainer.Parent = Content
+
+local DropdownCorner = Instance.new("UICorner")
+DropdownCorner.CornerRadius = UDim.new(0, 10)
+DropdownCorner.Parent = DropdownContainer
+
+local DropdownStroke = Instance.new("UIStroke")
+DropdownStroke.Color = THEME.DeepPurple
+DropdownStroke.Thickness = 1
+DropdownStroke.Transparency = 0.2
+DropdownStroke.Parent = DropdownContainer
+
+local PlayerListScroll = Instance.new("ScrollingFrame")
+PlayerListScroll.Name = "PlayerListScroll"
+PlayerListScroll.Size = UDim2.new(1, -8, 1, -8)
+PlayerListScroll.Position = UDim2.new(0, 4, 0, 4)
+PlayerListScroll.BackgroundTransparency = 1
+PlayerListScroll.BorderSizePixel = 0
+PlayerListScroll.ScrollBarThickness = 3
+PlayerListScroll.ScrollBarImageColor3 = THEME.ElectricPurple
+PlayerListScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+PlayerListScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+PlayerListScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+PlayerListScroll.Parent = DropdownContainer
+
+local PlayerListLayout = Instance.new("UIListLayout")
+PlayerListLayout.Padding = UDim.new(0, 5)
+PlayerListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+PlayerListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+PlayerListLayout.Parent = PlayerListScroll
+
+local PlayerListPadding = Instance.new("UIPadding")
+PlayerListPadding.PaddingTop = UDim.new(0, 2)
+PlayerListPadding.PaddingBottom = UDim.new(0, 2)
+PlayerListPadding.PaddingLeft = UDim.new(0, 2)
+PlayerListPadding.PaddingRight = UDim.new(0, 4)
+PlayerListPadding.Parent = PlayerListScroll
+
+local EmptyListLabel = Instance.new("TextLabel")
+EmptyListLabel.Size = UDim2.new(1, 0, 0, 40)
+EmptyListLabel.BackgroundTransparency = 1
+EmptyListLabel.Text = "No hay otros jugadores en el servidor"
+EmptyListLabel.Font = Enum.Font.GothamMedium
+EmptyListLabel.TextSize = 11
+EmptyListLabel.TextColor3 = THEME.TextMuted
+EmptyListLabel.Visible = false
+EmptyListLabel.Parent = PlayerListScroll
+
+-- ============================================================================
+-- EFECTOS VISUALES Y ARRASTRE (PC + MÓVIL)
+-- ============================================================================
+local function addHoverEffect(button, normalColor, hoverColor)
+    button.MouseEnter:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.14), {
+            BackgroundColor3 = hoverColor,
+        }):Play()
+    end)
+    button.MouseLeave:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.14), {
+            BackgroundColor3 = normalColor,
+        }):Play()
+    end)
+end
+
+addHoverEffect(MinimizeBtn, THEME.BgCard, THEME.DeepPurple)
+addHoverEffect(CloseBtn, THEME.BgCard, Color3.fromRGB(70, 18, 38))
+addHoverEffect(delayMinusBtn, THEME.BgInput, THEME.DeepPurple)
+addHoverEffect(delayPlusBtn, THEME.BgInput, THEME.DeepPurple)
+addHoverEffect(sizeMinusBtn, THEME.BgInput, THEME.DeepPurple)
+addHoverEffect(sizePlusBtn, THEME.BgInput, THEME.DeepPurple)
+addHoverEffect(SizeValueBtn, THEME.BgInput, THEME.DeepPurple)
+addHoverEffect(ResetBtn, THEME.BgCard, Color3.fromRGB(48, 22, 86))
+addHoverEffect(RetryFailedBtn, THEME.BgCard, Color3.fromRGB(58, 36, 20))
+addHoverEffect(DropdownBtn, THEME.BgHeader, Color3.fromRGB(34, 20, 64))
+
+task.spawn(function()
+    local angle = 0
+    while not state.destroyed and MainFrame.Parent do
+        angle = (angle + 2) % 360
+        StrokeGradient.Rotation = angle
+        task.wait(0.03)
+    end
+end)
+
+do
+    local dragging = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    Header.InputBegan:Connect(function(input)
+        if
+            input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragging = true
+            dragStart = input.Position
+            startPos = MainFrame.Position
+
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    Header.InputChanged:Connect(function(input)
+        if
+            input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragInput = input
+        end
+    end)
+
+    table.insert(
+        connections,
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and input == dragInput then
+                local delta = input.Position - dragStart
+                MainFrame.Position = UDim2.new(
+                    startPos.X.Scale,
+                    startPos.X.Offset + delta.X,
+                    startPos.Y.Scale,
+                    startPos.Y.Offset + delta.Y
+                )
+            end
+        end)
+    )
+end
+
+-- ============================================================================
+-- GESTIÓN DE FILAS DE JUGADORES Y ESTADOS EN VIVO
+-- ============================================================================
+local function setStatus(text, color)
+    StatusDetailLabel.Text = text
+    StatusDetailLabel.TextColor3 = color or THEME.TextMuted
+end
+
+local function refreshCounters()
+    local okCount = 0
+    local failCount = 0
+    local pendingCount = 0
+    local totalActive = 0
+
+    for _, entry in ipairs(orderedEntries) do
+        if entry.status == "success" then
+            okCount += 1
+        elseif entry.status == "failed" then
+            failCount += 1
+        elseif entry.status == "pending" or entry.status == "sending" then
+            pendingCount += 1
+        end
+
+        if entry.player and entry.player.Parent == Players then
+            totalActive += 1
+        end
+    end
+
+    CounterLabel.Text = string.format("OK: %d  •  Fallos: %d  •  Cola: %d", okCount, failCount, pendingCount)
+    DropdownTitle.Text = string.format("📋 Lista de jugadores (%d)", #orderedEntries)
+    EmptyListLabel.Visible = (#orderedEntries == 0)
+
+    if failCount > 0 then
+        RetryFailedBtn.Text = string.format("⚡ Reintentar (%d)", failCount)
+    else
+        RetryFailedBtn.Text = "⚡ Reintentar fallos"
+    end
+
+    return okCount, failCount, pendingCount, totalActive
+end
+
+local function updateEntryRowVisual(entry)
+    if not entry or not entry.row or not entry.row.Parent then
+        return
+    end
+
+    entry.orderLabel.Text = "#" .. tostring(entry.order)
+    entry.nameLabel.Text = entry.username
+
+    if entry.status == "pending" then
+        entry.dot.BackgroundColor3 = THEME.Pending
+        entry.statusLabel.Text = "⏳ " .. (entry.detail or "En cola")
+        entry.statusLabel.TextColor3 = THEME.TextMuted
+        entry.rowStroke.Color = THEME.DeepPurple
+        entry.rowStroke.Transparency = 0.55
+        entry.retryBtn.Visible = true
+    elseif entry.status == "sending" then
+        entry.dot.BackgroundColor3 = THEME.BrightViolet
+        entry.statusLabel.Text = "⚡ " .. (entry.detail or "Enviando...")
+        entry.statusLabel.TextColor3 = THEME.BrightViolet
+        entry.rowStroke.Color = THEME.ElectricPurple
+        entry.rowStroke.Transparency = 0.05
+        entry.retryBtn.Visible = false
+    elseif entry.status == "success" then
+        entry.dot.BackgroundColor3 = THEME.Success
+        entry.statusLabel.Text = "✓ " .. (entry.detail or "Enviado")
+        entry.statusLabel.TextColor3 = THEME.Success
+        entry.rowStroke.Color = Color3.fromRGB(40, 130, 88)
+        entry.rowStroke.Transparency = 0.35
+        entry.retryBtn.Visible = (entry.player and entry.player.Parent == Players)
+    elseif entry.status == "failed" then
+        entry.dot.BackgroundColor3 = THEME.Danger
+        entry.statusLabel.Text = "✕ " .. (entry.detail or "Fallo")
+        entry.statusLabel.TextColor3 = THEME.Danger
+        entry.rowStroke.Color = THEME.Danger
+        entry.rowStroke.Transparency = 0.3
+        entry.retryBtn.Visible = (entry.player and entry.player.Parent == Players)
+    elseif entry.status == "left" then
+        entry.dot.BackgroundColor3 = Color3.fromRGB(95, 85, 115)
+        entry.statusLabel.Text = "🚪 " .. (entry.detail or "Salió")
+        entry.statusLabel.TextColor3 = Color3.fromRGB(120, 110, 140)
+        entry.rowStroke.Color = Color3.fromRGB(55, 45, 75)
+        entry.rowStroke.Transparency = 0.65
+        entry.retryBtn.Visible = false
+    end
+end
+
+local function processSingleEntry(entry)
+    if not entry or state.destroyed then
+        return
+    end
+
+    if not entry.player or entry.player.Parent ~= Players then
+        entry.status = "left"
+        entry.detail = "Salió del servidor"
+        updateEntryRowVisual(entry)
+        refreshCounters()
+        return
+    end
+
+    entry.status = "sending"
+    entry.detail = "Enviando..."
+    updateEntryRowVisual(entry)
+    setStatus("Enviando duelo a " .. entry.username .. "...", THEME.BrightViolet)
+    refreshCounters()
+
+    local ok, info = sendDuelInvitation(entry.userId, entry.username)
+    if state.destroyed then
+        return
+    end
+
+    if ok then
+        entry.status = "success"
+        entry.detail = info or "Enviado"
+        setStatus("✓ Enviado a " .. entry.username .. " (" .. entry.detail .. ")", THEME.Success)
+    else
+        entry.status = "failed"
+        entry.detail = info or "Fallo"
+        setStatus("✕ Falló con " .. entry.username .. ": " .. entry.detail, THEME.Danger)
+    end
+
+    updateEntryRowVisual(entry)
+    refreshCounters()
+end
+
+local function createEntryRow(entry)
+    local row = Instance.new("Frame")
+    row.Name = "PlayerRow_" .. tostring(entry.userId)
+    row.Size = UDim2.new(1, 0, 0, 38)
+    row.BackgroundColor3 = THEME.BgRow
+    row.BorderSizePixel = 0
+    row.LayoutOrder = entry.order
+    row.Parent = PlayerListScroll
+
+    local rowCorner = Instance.new("UICorner")
+    rowCorner.CornerRadius = UDim.new(0, 8)
+    rowCorner.Parent = row
+
+    local rowStroke = Instance.new("UIStroke")
+    rowStroke.Color = THEME.DeepPurple
+    rowStroke.Thickness = 1
+    rowStroke.Transparency = 0.5
+    rowStroke.Parent = row
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.new(0, 7, 0, 7)
+    dot.Position = UDim2.new(0, 8, 0.5, -3)
+    dot.BackgroundColor3 = THEME.Pending
+    dot.BorderSizePixel = 0
+    dot.Parent = row
+
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = dot
+
+    local orderLabel = Instance.new("TextLabel")
+    orderLabel.Size = UDim2.new(0, 24, 1, 0)
+    orderLabel.Position = UDim2.new(0, 19, 0, 0)
+    orderLabel.BackgroundTransparency = 1
+    orderLabel.Text = "#" .. tostring(entry.order)
+    orderLabel.Font = Enum.Font.GothamBold
+    orderLabel.TextSize = 10
+    orderLabel.TextColor3 = THEME.BrightViolet
+    orderLabel.TextXAlignment = Enum.TextXAlignment.Left
+    orderLabel.Parent = row
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Size = UDim2.new(1, -80, 0, 16)
+    nameLabel.Position = UDim2.new(0, 44, 0, 4)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = entry.username
+    nameLabel.Font = Enum.Font.GothamBold
+    nameLabel.TextSize = 11
+    nameLabel.TextColor3 = THEME.TextPrimary
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+    nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    nameLabel.Parent = row
+
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Size = UDim2.new(1, -80, 0, 15)
+    statusLabel.Position = UDim2.new(0, 44, 0, 20)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Text = "⏳ En cola"
+    statusLabel.Font = Enum.Font.GothamMedium
+    statusLabel.TextSize = 10
+    statusLabel.TextColor3 = THEME.TextMuted
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    statusLabel.Parent = row
+
+    local retryBtn = Instance.new("TextButton")
+    retryBtn.Size = UDim2.new(0, 26, 0, 24)
+    retryBtn.Position = UDim2.new(1, -32, 0.5, -12)
+    retryBtn.BackgroundColor3 = THEME.BgCard
+    retryBtn.Text = "↻"
+    retryBtn.Font = Enum.Font.GothamBold
+    retryBtn.TextSize = 13
+    retryBtn.TextColor3 = THEME.BrightViolet
+    retryBtn.AutoButtonColor = false
+    retryBtn.Parent = row
+
+    local retryCorner = Instance.new("UICorner")
+    retryCorner.CornerRadius = UDim.new(0, 6)
+    retryCorner.Parent = retryBtn
+
+    addHoverEffect(retryBtn, THEME.BgCard, THEME.DeepPurple)
+
+    retryBtn.MouseButton1Click:Connect(function()
+        if entry.status == "sending" then
+            return
+        end
+
+        if not entry.player or entry.player.Parent ~= Players then
+            entry.status = "left"
+            entry.detail = "Salió del servidor"
+            updateEntryRowVisual(entry)
+            refreshCounters()
+            return
+        end
+
+        if state.enabled then
+            entry.status = "pending"
+            entry.detail = "Reintento en cola"
+            updateEntryRowVisual(entry)
+            refreshCounters()
+            setStatus("Puesto en cola: " .. entry.username, THEME.BrightViolet)
+        else
+            -- Si el auto-envío está en OFF, permite probar/enviar a ese jugador manualmente al instante
+            task.spawn(function()
+                processSingleEntry(entry)
+            end)
+        end
+    end)
+
+    entry.row = row
+    entry.rowStroke = rowStroke
+    entry.dot = dot
+    entry.orderLabel = orderLabel
+    entry.nameLabel = nameLabel
+    entry.statusLabel = statusLabel
+    entry.retryBtn = retryBtn
+
+    updateEntryRowVisual(entry)
+end
+
+local function registerPlayer(player, isNewJoin)
+    if not player or player == LocalPlayer then
+        return nil
+    end
+
+    local uid = player.UserId
+    local existing = entriesByUserId[uid]
+    if existing then
+        existing.player = player
+        existing.username = player.Name
+        if existing.status == "left" then
+            existing.status = "pending"
+            existing.detail = "Reingresó • En cola"
+            updateEntryRowVisual(existing)
+            refreshCounters()
+        end
+        return existing
+    end
+
+    local entry = {
+        order = #orderedEntries + 1,
+        userId = uid,
+        username = player.Name,
+        player = player,
+        status = "pending",
+        detail = isNewJoin and "Nuevo • En cola" or "En cola",
+    }
+
+    table.insert(orderedEntries, entry)
+    entriesByUserId[uid] = entry
+    createEntryRow(entry)
+    refreshCounters()
+
+    return entry
+end
+
+local function rebuildPlayerList()
+    for _, entry in ipairs(orderedEntries) do
+        if entry.row and entry.row.Parent then
+            entry.row:Destroy()
+        end
+    end
+
+    orderedEntries = {}
+    entriesByUserId = {}
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        registerPlayer(plr, false)
+    end
+
+    refreshCounters()
+end
+
+-- ============================================================================
+-- CONTROLES DE LA INTERFAZ
+-- ============================================================================
+local function setDelay(newValue)
+    local clamped = math.clamp(math.floor(newValue * 10 + 0.5) / 10, 0.1, 60)
+    state.delay = clamped
+    DelayBox.Text = string.format("%.1f", clamped)
+end
+
+local function setGuiScale(newScale)
+    local clamped = math.clamp(math.floor(newScale * 100 + 0.5) / 100, 0.6, 1.5)
+    state.scale = clamped
+    SizeValueBtn.Text = string.format("%d%%", math.floor(clamped * 100 + 0.5))
+    TweenService:Create(UIScaleObj, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Scale = clamped,
+    }):Play()
+end
+
+local function updateDropdownVisuals()
+    DropdownArrow.Text = state.listExpanded and "▲" or "▼"
+
+    if state.minimized then
+        return
+    end
+
+    if state.listExpanded then
+        DropdownContainer.Visible = true
+        TweenService:Create(DropdownContainer, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, 0, 0, DROPDOWN_HEIGHT),
+        }):Play()
+        TweenService:Create(MainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = EXPANDED_SIZE,
+        }):Play()
+    else
+        TweenService:Create(DropdownContainer, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, 0, 0, 0),
+        }):Play()
+        TweenService:Create(MainFrame, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = COLLAPSED_SIZE,
+        }):Play()
+        task.delay(0.21, function()
+            if not state.listExpanded and DropdownContainer and DropdownContainer.Parent then
+                DropdownContainer.Visible = false
+            end
+        end)
+    end
+end
+
+local function updateToggleVisuals()
+    if state.enabled then
+        ToggleBtn.Text = "AUTO SEND: ON"
+        TweenService:Create(ToggleBtn, TweenInfo.new(0.2), {
+            BackgroundColor3 = THEME.ElectricPurple,
+        }):Play()
+        TweenService:Create(ToggleStroke, TweenInfo.new(0.2), {
+            Color = Color3.fromRGB(238, 170, 255),
+            Transparency = 0,
+        }):Play()
+        TweenService:Create(LiveDot, TweenInfo.new(0.2), {
+            BackgroundColor3 = THEME.Success,
+        }):Play()
+    else
+        ToggleBtn.Text = "AUTO SEND: OFF"
+        TweenService:Create(ToggleBtn, TweenInfo.new(0.2), {
+            BackgroundColor3 = THEME.OffButton,
+        }):Play()
+        TweenService:Create(ToggleStroke, TweenInfo.new(0.2), {
+            Color = THEME.ElectricPurple,
+            Transparency = 0.45,
+        }):Play()
+        TweenService:Create(LiveDot, TweenInfo.new(0.2), {
+            BackgroundColor3 = THEME.TextMuted,
+        }):Play()
+        setStatus("En pausa • Pulsa ON para continuar", THEME.TextMuted)
+    end
+end
+
+ToggleBtn.MouseButton1Click:Connect(function()
+    state.enabled = not state.enabled
+    updateToggleVisuals()
+
+    if state.enabled then
+        -- Asegurar que todos los jugadores actuales estén registrados
+        for _, plr in ipairs(Players:GetPlayers()) do
+            registerPlayer(plr, false)
+        end
+
+        local _, _, pendingCount = refreshCounters()
+        if pendingCount > 0 then
+            setStatus("Iniciando envíos en orden...", THEME.BrightViolet)
+        else
+            setStatus("Todos procesados • Esperando nuevos...", THEME.Success)
+        end
+    end
+end)
+
+delayMinusBtn.MouseButton1Click:Connect(function()
+    setDelay(state.delay - 0.5)
+end)
+
+delayPlusBtn.MouseButton1Click:Connect(function()
+    setDelay(state.delay + 0.5)
+end)
+
+DelayBox.FocusLost:Connect(function()
+    local normalized = DelayBox.Text:gsub(",", ".")
+    local parsed = tonumber(normalized)
+    if parsed then
+        setDelay(parsed)
+    else
+        DelayBox.Text = string.format("%.1f", state.delay)
+    end
+end)
+
+sizeMinusBtn.MouseButton1Click:Connect(function()
+    setGuiScale(state.scale - 0.1)
+end)
+
+sizePlusBtn.MouseButton1Click:Connect(function()
+    setGuiScale(state.scale + 0.1)
+end)
+
+SizeValueBtn.MouseButton1Click:Connect(function()
+    setGuiScale(1.0)
+end)
+
+DropdownBtn.MouseButton1Click:Connect(function()
+    state.listExpanded = not state.listExpanded
+    updateDropdownVisuals()
+end)
+
+ResetBtn.MouseButton1Click:Connect(function()
+    rebuildPlayerList()
+
+    if state.enabled then
+        setStatus("Invites reseteados • Reiniciando desde #1", THEME.BrightViolet)
+    else
+        setStatus("Invites reseteados • Lista lista para enviar", THEME.BrightViolet)
+    end
+
+    ResetBtn.Text = "✓ Reseteado"
+    TweenService:Create(ResetBtn, TweenInfo.new(0.15), {
+        BackgroundColor3 = THEME.ElectricPurple,
+        TextColor3 = Color3.fromRGB(255, 255, 255),
+    }):Play()
+
+    task.delay(0.8, function()
+        if ResetBtn and ResetBtn.Parent then
+            ResetBtn.Text = "↻ Reset Invites"
+            TweenService:Create(ResetBtn, TweenInfo.new(0.2), {
+                BackgroundColor3 = THEME.BgCard,
+                TextColor3 = THEME.BrightViolet,
+            }):Play()
+        end
+    end)
+end)
+
+RetryFailedBtn.MouseButton1Click:Connect(function()
+    local requeued = 0
+    for _, entry in ipairs(orderedEntries) do
+        if entry.status == "failed" and entry.player and entry.player.Parent == Players then
+            entry.status = "pending"
+            entry.detail = "Reintento en cola"
+            updateEntryRowVisual(entry)
+            requeued += 1
+        end
+    end
+
+    refreshCounters()
+
+    if requeued > 0 then
+        setStatus("Reencolados " .. tostring(requeued) .. " jugadores fallidos", THEME.Warning)
+    else
+        setStatus("No hay fallos activos por reintentar", THEME.TextMuted)
+    end
+end)
+
+MinimizeBtn.MouseButton1Click:Connect(function()
+    state.minimized = not state.minimized
+    MinimizeBtn.Text = state.minimized and "+" or "—"
+
+    local targetSize = MINI_SIZE
+    if not state.minimized then
+        targetSize = state.listExpanded and EXPANDED_SIZE or COLLAPSED_SIZE
+    end
+
+    TweenService:Create(MainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Size = targetSize,
+    }):Play()
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    state.enabled = false
+    state.destroyed = true
+
+    for _, conn in ipairs(connections) do
+        if conn and conn.Connected then
+            conn:Disconnect()
+        end
+    end
+
+    if ScreenGui and ScreenGui.Parent then
+        ScreenGui:Destroy()
+    end
+end)
+
+-- Eventos de entrada / salida de jugadores
+table.insert(
+    connections,
+    Players.PlayerAdded:Connect(function(newPlayer)
+        if state.destroyed then
+            return
+        end
+
+        local entry = registerPlayer(newPlayer, true)
+        if entry and state.enabled then
+            setStatus("Nuevo jugador añadido: " .. newPlayer.Name, THEME.BrightViolet)
+        end
+    end)
+)
+
+table.insert(
+    connections,
+    Players.PlayerRemoving:Connect(function(leavingPlayer)
+        if state.destroyed then
+            return
+        end
+
+        local entry = entriesByUserId[leavingPlayer.UserId]
+        if entry then
+            if entry.status == "success" then
+                entry.detail = (entry.detail or "OK") .. " · Salió"
+            elseif entry.status ~= "sending" then
+                entry.status = "left"
+                entry.detail = "Salió del servidor"
+            end
+            updateEntryRowVisual(entry)
+        end
+
+        task.defer(refreshCounters)
+    end)
+)
+
+-- ============================================================================
+-- INICIALIZACIÓN Y BUCLE DE ENVÍO EN ORDEN
+-- ============================================================================
+rebuildPlayerList()
+
+-- Detección del método activo (reintenta si Net tarda un poco en cargar)
+task.spawn(function()
+    for _ = 1, 5 do
+        if state.destroyed then
+            return
+        end
+
+        local remote = getDuelRemote()
+        if remote then
+            MethodBadge.Text = "⚡ Remote"
+            MethodBadge.TextColor3 = THEME.Success
+            return
+        end
+
+        MethodBadge.Text = "🖥 GUI Fallback"
+        MethodBadge.TextColor3 = THEME.Warning
+        task.wait(1)
+    end
+end)
+
+local function interruptibleWait(seconds)
+    local elapsed = 0
+    while elapsed < seconds do
+        if state.destroyed or not state.enabled then
+            return false
+        end
+        local step = math.min(0.05, seconds - elapsed)
+        task.wait(step)
+        elapsed += step
+    end
+    return true
+end
+
+task.spawn(function()
+    while not state.destroyed do
+        if not state.enabled then
+            task.wait(0.15)
+            continue
+        end
+
+        -- Busca el siguiente jugador pendiente respetando estrictamente el orden (#1, #2, #3...)
+        local nextEntry = nil
+        for _, entry in ipairs(orderedEntries) do
+            if entry.status == "pending" then
+                if entry.player and entry.player.Parent == Players then
+                    nextEntry = entry
+                    break
+                else
+                    entry.status = "left"
+                    entry.detail = "Salió del servidor"
+                    updateEntryRowVisual(entry)
+                end
+            end
+        end
+
+        if not nextEntry then
+            local okCount, failCount = refreshCounters()
+            if failCount > 0 then
+                setStatus(
+                    string.format("Listo (%d OK, %d fallos) • Esperando nuevos...", okCount, failCount),
+                    THEME.Warning
+                )
+            else
+                setStatus("Todos enviados • Esperando nuevos...", THEME.Success)
+            end
+            task.wait(0.35)
+            continue
+        end
+
+        processSingleEntry(nextEntry)
+
+        -- Espera el tiempo configurado antes de pasar al siguiente jugador
+        interruptibleWait(state.delay)
+    end
+end)
